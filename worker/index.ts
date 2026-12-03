@@ -2,6 +2,7 @@ import { handleAiGame } from "../server/aiGame";
 import { handleAskScholar } from "../server/askScholar";
 import { handleFeedback } from "../server/feedback";
 import { handleFetchPaper } from "../server/fetchPaper";
+import { isHuman } from "../server/humanCheck";
 import { handleLeaderboard, withListCache, type BoardStore } from "../server/leaderboard";
 import type { BoardEntry } from "../src/leaderboard";
 
@@ -38,6 +39,7 @@ interface Env {
   LEADERBOARD_READ_LIMITER?: RateLimiter;
   GEMINI_API_KEY?: string;
   GROQ_API_KEY?: string;
+  TURNSTILE_SECRET_KEY?: string;
 }
 
 // Security headers for responses made here (the _headers file covers the
@@ -54,6 +56,10 @@ function withHeaders(response: Response): Response {
   return copy;
 }
 
+// The AI routes also need a Turnstile token from the game (humanCheck.ts),
+// since the limits below are loose: Cloudflare counts per location and
+// catches up in the background.
+//
 // Each visitor (by IP address) gets a limited number of calls a minute, so
 // nobody can hammer other servers or burn through the shared AI quota.
 async function allowed(limiter: RateLimiter | undefined, request: Request): Promise<boolean> {
@@ -93,6 +99,7 @@ function cachedBoardStore(kv: Env["LEADERBOARD"]): BoardStore {
 }
 
 const tooMany = () => Response.json({ error: "Too many requests. Wait a minute and try again." }, { status: 429 });
+const notHuman = () => Response.json({ error: "Couldn't confirm you're a person. Reload the page and try again." }, { status: 403 });
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -103,6 +110,7 @@ export default {
     }
     if (pathname === "/api/ai-game") {
       if (!(await allowed(env.AI_LIMITER, request))) return withHeaders(tooMany());
+      if (!(await isHuman(request, env.TURNSTILE_SECRET_KEY))) return withHeaders(notHuman());
       const store = {
         get: (key: string) => env.AI_WORLDS.get(key, "json"),
         put: (key: string, value: string) => env.AI_WORLDS.put(key, value),
@@ -113,6 +121,7 @@ export default {
       // Its own limit, so players asking questions can't use up the quota
       // that writing new papers' worlds needs.
       if (!(await allowed(env.ASK_LIMITER, request))) return withHeaders(tooMany());
+      if (!(await isHuman(request, env.TURNSTILE_SECRET_KEY))) return withHeaders(notHuman());
       return withHeaders(await handleAskScholar(request, { geminiKey: env.GEMINI_API_KEY, groqKey: env.GROQ_API_KEY }));
     }
     if (pathname === "/api/leaderboard") {

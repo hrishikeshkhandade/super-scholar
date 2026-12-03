@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { TOKEN_HEADER } from "../src/humanCheckHeader";
 import worker from "../worker/index";
 
 // A fake Cloudflare environment: game files, saved results, and limiters.
@@ -19,12 +20,29 @@ function fakeEnv(options: { allow?: boolean; saved?: unknown } = {}) {
     AI_LIMITER: { limit: async () => ({ success: options.allow ?? true }) },
     LEADERBOARD_READ_LIMITER: { limit: async () => ({ success: options.allow ?? true }) },
     GEMINI_API_KEY: "test-key-not-real",
+    TURNSTILE_SECRET_KEY: "test-secret-not-real",
   };
   return { env, puts, feedbackPuts, leaderboardLists };
 }
 
-const aiRequest = (body: unknown) =>
-  new Request("https://game.test/api/ai-game", { method: "POST", body: JSON.stringify(body) });
+// Sent by the game with a Turnstile token, which the fake Cloudflare below accepts.
+const aiRequest = (body: unknown, token = "good-token") =>
+  new Request("https://game.test/api/ai-game", { method: "POST", headers: { [TOKEN_HEADER]: token }, body: JSON.stringify(body) });
+
+// Stands in for Cloudflare's Turnstile check and counts calls to anything else (the AIs).
+function fakeInternet() {
+  const aiCalls: string[] = [];
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    if (url.includes("challenges.cloudflare.com")) {
+      return Response.json({ success: (init.body as FormData).get("response") === "good-token" });
+    }
+    aiCalls.push(url);
+    return new Response("{}", { status: 500 });
+  });
+  return aiCalls;
+}
+
+afterEach(() => vi.unstubAllGlobals());
 
 const validBody = {
   title: "How Plants Make Food",
@@ -52,12 +70,37 @@ describe("Cloudflare worker", () => {
   });
 
   it("rejects bad AI requests before calling any AI", async () => {
+    const aiCalls = fakeInternet();
     const { env } = fakeEnv();
-    expect((await worker.fetch(new Request("https://game.test/api/ai-game"), env)).status).toBe(405);
+    const get = new Request("https://game.test/api/ai-game", { headers: { [TOKEN_HEADER]: "good-token" } });
+    expect((await worker.fetch(get, env)).status).toBe(405);
     expect((await worker.fetch(aiRequest({ title: "" }), env)).status).toBe(400);
+    expect(aiCalls).toEqual([]);
+  });
+
+  it("refuses AI requests without a token Cloudflare vouches for, before calling any AI", async () => {
+    const aiCalls = fakeInternet();
+    const { env } = fakeEnv();
+    const noToken = new Request("https://game.test/api/ai-game", { method: "POST", body: JSON.stringify(validBody) });
+    expect((await worker.fetch(noToken, env)).status).toBe(403);
+    expect((await worker.fetch(aiRequest(validBody, "forged-token"), env)).status).toBe(403);
+    const ask = new Request("https://game.test/api/ask-scholar", { method: "POST", body: "{}" });
+    const refused = await worker.fetch(ask, env);
+    expect(refused.status).toBe(403);
+    expect(refused.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(aiCalls).toEqual([]);
+  });
+
+  it("refuses AI requests when the Turnstile secret isn't set", async () => {
+    const aiCalls = fakeInternet();
+    const { env } = fakeEnv();
+    const response = await worker.fetch(aiRequest(validBody), { ...env, TURNSTILE_SECRET_KEY: undefined });
+    expect(response.status).toBe(403);
+    expect(aiCalls).toEqual([]);
   });
 
   it("returns a saved result without calling the AI", async () => {
+    fakeInternet();
     const saved = { worlds: [{ name: "Saved world" }] };
     const { env, puts } = fakeEnv({ saved });
     const response = await worker.fetch(aiRequest(validBody), env);
