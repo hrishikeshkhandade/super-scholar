@@ -5,6 +5,7 @@ import worker from "../worker/index";
 function fakeEnv(options: { allow?: boolean; saved?: unknown } = {}) {
   const puts: string[] = [];
   const feedbackPuts: string[] = [];
+  const leaderboardLists: number[] = [];
   const env = {
     ASSETS: { fetch: async () => new Response("<html>game</html>") },
     AI_WORLDS: {
@@ -12,13 +13,14 @@ function fakeEnv(options: { allow?: boolean; saved?: unknown } = {}) {
       put: async (key: string) => void puts.push(key),
     },
     FEEDBACK: { put: async (key: string) => void feedbackPuts.push(key) },
-    LEADERBOARD: { get: async () => null, put: async () => {}, list: async () => ({ keys: [], list_complete: true }) },
+    LEADERBOARD: { get: async () => null, put: async () => {}, list: async () => (leaderboardLists.push(1), { keys: [], list_complete: true }) },
     DOWNLOAD_LIMITER: { limit: async () => ({ success: options.allow ?? true }) },
     FEEDBACK_LIMITER: { limit: async () => ({ success: options.allow ?? true }) },
     AI_LIMITER: { limit: async () => ({ success: options.allow ?? true }) },
+    LEADERBOARD_READ_LIMITER: { limit: async () => ({ success: options.allow ?? true }) },
     GEMINI_API_KEY: "test-key-not-real",
   };
-  return { env, puts, feedbackPuts };
+  return { env, puts, feedbackPuts, leaderboardLists };
 }
 
 const aiRequest = (body: unknown) =>
@@ -46,6 +48,7 @@ describe("Cloudflare worker", () => {
     const { env } = fakeEnv({ allow: false });
     expect((await worker.fetch(aiRequest(validBody), env)).status).toBe(429);
     expect((await worker.fetch(new Request("https://game.test/api/fetch-paper?id=W1"), env)).status).toBe(429);
+    expect((await worker.fetch(new Request("https://game.test/api/leaderboard?paper=bitcoin-2008"), env)).status).toBe(429);
   });
 
   it("rejects bad AI requests before calling any AI", async () => {
@@ -74,5 +77,13 @@ describe("Cloudflare worker", () => {
     expect((await send({ answers: { best: "x".repeat(301) } })).status).toBe(400);
     expect(feedbackPuts).toHaveLength(1);
   });
-});
 
+  it("reads each leaderboard from KV once for a burst of visitors", async () => {
+    const { env, leaderboardLists } = fakeEnv();
+    for (let i = 0; i < 20; i++) {
+      const response = await worker.fetch(new Request("https://game.test/api/leaderboard?paper=bitcoin-2008"), env);
+      expect(response.status).toBe(200);
+    }
+    expect(leaderboardLists).toHaveLength(1);
+  });
+});

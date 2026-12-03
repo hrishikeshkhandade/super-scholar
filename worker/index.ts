@@ -2,7 +2,7 @@ import { handleAiGame } from "../server/aiGame";
 import { handleAskScholar } from "../server/askScholar";
 import { handleFeedback } from "../server/feedback";
 import { handleFetchPaper } from "../server/fetchPaper";
-import { handleLeaderboard, type BoardStore } from "../server/leaderboard";
+import { handleLeaderboard, withListCache, type BoardStore } from "../server/leaderboard";
 import type { BoardEntry } from "../src/leaderboard";
 
 // The Cloudflare Worker behind the site. Game files (HTML, JS, images) are
@@ -35,6 +35,7 @@ interface Env {
   AI_LIMITER?: RateLimiter;
   ASK_LIMITER?: RateLimiter;
   LEADERBOARD_LIMITER?: RateLimiter;
+  LEADERBOARD_READ_LIMITER?: RateLimiter;
   GEMINI_API_KEY?: string;
   GROQ_API_KEY?: string;
 }
@@ -80,6 +81,17 @@ function boardStore(kv: Env["LEADERBOARD"]): BoardStore {
   };
 }
 
+// One cached board store per KV binding, kept for as long as Cloudflare
+// keeps this copy of the worker running. (Cloudflare's edge cache would be
+// shared more widely, but it does nothing on workers.dev sites.)
+const BOARD_CACHE_MS = 30_000;
+const cachedBoards = new WeakMap<Env["LEADERBOARD"], BoardStore>();
+function cachedBoardStore(kv: Env["LEADERBOARD"]): BoardStore {
+  let store = cachedBoards.get(kv);
+  if (!store) cachedBoards.set(kv, (store = withListCache(boardStore(kv), BOARD_CACHE_MS)));
+  return store;
+}
+
 const tooMany = () => Response.json({ error: "Too many requests. Wait a minute and try again." }, { status: 429 });
 
 export default {
@@ -104,9 +116,11 @@ export default {
       return withHeaders(await handleAskScholar(request, { geminiKey: env.GEMINI_API_KEY, groqKey: env.GROQ_API_KEY }));
     }
     if (pathname === "/api/leaderboard") {
-      // Reading is free; adding a score is limited per visitor.
-      if (request.method === "POST" && !(await allowed(env.LEADERBOARD_LIMITER, request))) return withHeaders(tooMany());
-      return withHeaders(await handleLeaderboard(request, boardStore(env.LEADERBOARD)));
+      // Adding a score and reading the boards have separate limits, since
+      // a player reads far more often than they add a score.
+      const limiter = request.method === "POST" ? env.LEADERBOARD_LIMITER : env.LEADERBOARD_READ_LIMITER;
+      if (!(await allowed(limiter, request))) return withHeaders(tooMany());
+      return withHeaders(await handleLeaderboard(request, cachedBoardStore(env.LEADERBOARD)));
     }
     if (pathname === "/api/feedback") {
       if (!(await allowed(env.FEEDBACK_LIMITER, request))) return withHeaders(tooMany());

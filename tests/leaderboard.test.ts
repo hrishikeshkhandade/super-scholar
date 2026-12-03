@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { handleLeaderboard } from "../server/leaderboard";
+import { handleLeaderboard, withListCache } from "../server/leaderboard";
 import { LIBRARY } from "../src/content/library";
 import { BOARD_SIZE, compareEntries, formatTime, nicknameProblem, parseSubmission, type BoardEntry } from "../src/leaderboard";
 import { bossQuestionKey, endRun, finishRun, finishedRun, loadRun, practiceKey, recordAnswer, recordStars, runResult, startRun } from "../src/run";
@@ -134,5 +134,49 @@ describe("leaderboard runs", () => {
     expect(finishedRun("someone-else", storage)).toBeUndefined();
     endRun(storage);
     expect(finishedRun(paper.id, storage)).toBeUndefined();
+  });
+});
+
+describe("leaderboard read cache", () => {
+  // A memory store that counts how often the whole list is read.
+  function countingStore() {
+    const store = memoryStore();
+    let lists = 0;
+    return { store: { ...store, list: (prefix: string) => (lists++, store.list(prefix)) }, lists: () => lists };
+  }
+  const read = (paper: string) => new Request(`https://game.test/api/leaderboard?paper=${paper}`);
+
+  it("serves a burst of reads from one KV list until the copy is 30 seconds old", async () => {
+    const { store, lists } = countingStore();
+    let clock = 0;
+    const cached = withListCache(store, 30_000, () => clock);
+    for (let i = 0; i < 50; i++) expect((await handleLeaderboard(read("bitcoin-2008"), cached)).status).toBe(200);
+    expect(lists()).toBe(1);
+    clock = 30_000;
+    await handleLeaderboard(read("bitcoin-2008"), cached);
+    expect(lists()).toBe(2);
+  });
+
+  it("shows a new score on the next read instead of the cached board", async () => {
+    const { store, lists } = countingStore();
+    const cached = withListCache(store, 30_000, () => 0);
+    await handleLeaderboard(read("bitcoin-2008"), cached);
+    await handleLeaderboard(read("satoshi-other"), cached);
+    await handleLeaderboard(post("Adhi", 15), cached);
+    const board = (await (await handleLeaderboard(read("bitcoin-2008"), cached)).json()) as { entries: BoardEntry[] };
+    expect(board.entries.map((e) => e.name)).toEqual(["Adhi"]);
+    // The other paper's copy is still used.
+    const before = lists();
+    await handleLeaderboard(read("satoshi-other"), cached);
+    expect(lists()).toBe(before);
+  });
+
+  it("doesn't keep a failed read", async () => {
+    let fail = true;
+    const store = { ...memoryStore(), list: async () => (fail ? Promise.reject(new Error("KV down")) : []) };
+    const cached = withListCache(store, 30_000, () => 0);
+    await expect(cached.list("entry:bitcoin-2008:")).rejects.toThrow("KV down");
+    fail = false;
+    await expect(cached.list("entry:bitcoin-2008:")).resolves.toEqual([]);
   });
 });

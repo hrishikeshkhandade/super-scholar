@@ -20,13 +20,14 @@
     { "binding": "LEADERBOARD", "id": "350540f193cc464e8adc5cdc5c6083a7" }
   ],
   // Per-visitor limits a minute: 20 paper downloads, 4 AI papers, 3 feedback sends,
-  // 6 questions to the Scholar, 5 leaderboard scores.
+  // 6 questions to the Scholar, 5 leaderboard scores, 30 leaderboard reads.
   "ratelimits": [
     { "name": "DOWNLOAD_LIMITER", "namespace_id": "1001", "simple": { "limit": 20, "period": 60 } },
     { "name": "AI_LIMITER", "namespace_id": "1002", "simple": { "limit": 4, "period": 60 } },
     { "name": "FEEDBACK_LIMITER", "namespace_id": "1003", "simple": { "limit": 3, "period": 60 } },
     { "name": "ASK_LIMITER", "namespace_id": "1004", "simple": { "limit": 6, "period": 60 } },
-    { "name": "LEADERBOARD_LIMITER", "namespace_id": "1005", "simple": { "limit": 5, "period": 60 } }
+    { "name": "LEADERBOARD_LIMITER", "namespace_id": "1005", "simple": { "limit": 5, "period": 60 } },
+    { "name": "LEADERBOARD_READ_LIMITER", "namespace_id": "1006", "simple": { "limit": 30, "period": 60 } }
   ],
   "observability": { "enabled": true }
 }

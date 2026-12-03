@@ -15,6 +15,30 @@ export interface BoardStore {
   list(prefix: string): Promise<BoardEntry[]>;
 }
 
+// Keeps each paper's list for ttlMs, so a burst of reads (a player
+// refreshing, or a script) costs one KV list instead of one each: the free
+// plan allows only 1,000 lists a day, and running out breaks every board.
+// Adding a score drops that paper's copy, so the next read is fresh.
+export function withListCache(store: BoardStore, ttlMs: number, now: () => number = Date.now): BoardStore {
+  const lists = new Map<string, { at: number; entries: Promise<BoardEntry[]> }>();
+  return {
+    get: (key) => store.get(key),
+    put: async (key, entry) => {
+      await store.put(key, entry);
+      for (const prefix of lists.keys()) if (key.startsWith(prefix)) lists.delete(prefix);
+    },
+    list: (prefix) => {
+      const saved = lists.get(prefix);
+      if (saved && now() - saved.at < ttlMs) return saved.entries;
+      const entries = store.list(prefix);
+      lists.set(prefix, { at: now(), entries });
+      // A failed read isn't kept, so the next one tries KV again.
+      entries.catch(() => lists.get(prefix)?.entries === entries && lists.delete(prefix));
+      return entries;
+    },
+  };
+}
+
 const paperPrefix = (paperId: string) => `entry:${paperId}:`;
 const entryKey = (paperId: string, name: string) => `${paperPrefix(paperId)}${name.toLowerCase()}`;
 const noStore = { "cache-control": "no-store" };
